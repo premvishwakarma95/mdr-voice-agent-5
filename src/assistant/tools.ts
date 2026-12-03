@@ -38,7 +38,7 @@ export const TOOLS = [
     function: {
       name: "mark_shipment_accepted",
       description:
-        "FINAL: the carrier is interested in this load / accepts it and will sign the rate confirmation. Only after " +
+        "FINAL: the carrier is interested in this shipment / accepts it and will sign the rate confirmation. Only after " +
         "you asked a plain confirmation question and they clearly said yes.",
       parameters: {
         type: "object",
@@ -56,7 +56,7 @@ export const TOOLS = [
     function: {
       name: "log_decline",
       description:
-        "FINAL and permanent: the carrier is NOT interested in this load (declines it); MDR stops calling and emails the broker. Only " +
+        "FINAL and permanent: the carrier is NOT interested in this shipment (declines it); MDR stops calling and emails the broker. Only " +
         "after a plain confirmation question and a clear yes. Never for 'not now' / 'busy' / 'later' (use " +
         "schedule_callback) or a cut-off, unclear 'no'.",
       parameters: {
