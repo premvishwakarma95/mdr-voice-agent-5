@@ -2,8 +2,9 @@
  * Vapi Live Call Control (docs.vapi.ai/calls/call-features) — copied from
  * Agent 3. Each call gets its own control URL (call.monitor.controlUrl, saved
  * on the attempt at dial time) that lets our server end an active call
- * outside the model's turn loop. Used when Everly is stuck in a phone menu
- * (IVR) with nobody to talk to: the call is hung up silently.
+ * outside the model's turn loop. Used to hang up silently when Everly is stuck
+ * in a phone menu (IVR), and to speak MDR's closing line and hang up after an
+ * outcome is recorded (sayAndEndCall).
  */
 const TIMEOUT_MS = 15_000;
 

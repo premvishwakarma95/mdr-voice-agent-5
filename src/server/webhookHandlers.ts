@@ -13,6 +13,10 @@
  *   log_follow_up → FOLLOW_UP_REQUIRED, normal retry schedule
  *   schedule_callback → FOLLOW_UP_REQUIRED, next call at the carrier's time
  *   reportIvrStep / reportIvrFailure → phone menu handling, copied from Agent 3
+ *
+ * Outcome tools end the call through closeWith(): the server speaks MDR's
+ * closing line and hangs up via Vapi Live Call Control, so Everly says nothing
+ * herself (the model skipped or doubled the closing on live test calls).
  */
 import type { HydratedDocument } from "mongoose";
 import { RateConfirmationCallAttempt, RateConfirmationRequest } from "../db/models/index.js";
