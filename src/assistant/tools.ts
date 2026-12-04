@@ -20,6 +20,15 @@ export function serverConfig() {
   };
 }
 
+/**
+ * Vapi speaks a default filler ("This will just take a sec.") when a tool
+ * starts unless the tool defines its own request-start message (seen on the
+ * 2026-12-04 local test call, before both tool results). The resend gets a
+ * natural "One moment."; outcome and phone-menu tools stay silent.
+ */
+const SILENT = [{ type: "request-start" as const, content: "", blocking: false }];
+const ONE_MOMENT = [{ type: "request-start" as const, content: "One moment.", blocking: false }];
+
 const DECLINE_REASONS = ["rate_too_low", "no_capacity", "equipment_unavailable", "lane_not_served", "other"] as const;
 
 export const IVR_FAILURE_REASONS = ["IVR_NO_MATCH", "IVR_DEAD_END", "IVR_LOOP", "IVR_NO_ANSWER"] as const;
@@ -35,6 +44,7 @@ export const TOOLS = [
       parameters: { type: "object", properties: {} },
     },
     server: serverConfig(),
+    messages: ONE_MOMENT,
   },
   {
     type: "function" as const,
@@ -53,6 +63,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   {
     type: "function" as const,
@@ -73,6 +84,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   {
     type: "function" as const,
@@ -88,6 +100,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   {
     type: "function" as const,
@@ -106,6 +119,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   {
     type: "function" as const,
@@ -127,20 +141,22 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   // Phone menus (IVR) — same three tools as Agent 3. dtmf is Vapi's built-in
   // keypad tool (no server; presses never reach our webhook, so end-of-call
   // also reads them from Vapi's message log).
-  { type: "dtmf" as const },
+  { type: "dtmf" as const, messages: SILENT },
   {
     type: "function" as const,
     function: {
       name: "reportIvrStep",
       description:
-        "Call this EVERY time you press a key on an automated phone menu (right after pressing it): the menu level (1 " +
-        "for the first menu, 2 for the next...), the options you heard as short strings like '2 Dispatch', the key you " +
-        "pressed, the option text you chose and your confidence 0-1. The answer tells you whether to keep going or stop " +
-        "(then call reportIvrFailure).",
+        "Call this ONLY in the same turn as a dtmf key press, right after it, with the key you actually pressed: the " +
+        "menu level (1 for the first menu, 2 for the next...), the options you heard as short strings like '2 Dispatch', " +
+        "the key, the option text you chose and your confidence 0-1. Never call it just because you heard (part of) a " +
+        "menu, and never for a key you didn't press. The answer tells you whether to keep going or stop (then call " +
+        "reportIvrFailure).",
       parameters: {
         type: "object",
         properties: {
@@ -154,6 +170,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   {
     type: "function" as const,
@@ -171,6 +188,7 @@ export const TOOLS = [
       },
     },
     server: serverConfig(),
+    messages: SILENT,
   },
   // Vapi's built-in call-termination tool — no server URL, handled natively.
   { type: "endCall" as const },

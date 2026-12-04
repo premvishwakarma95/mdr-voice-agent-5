@@ -30,3 +30,36 @@ export async function endCallSilently(controlUrl: string): Promise<void> {
     clearTimeout(timeout);
   }
 }
+
+/**
+ * Speaks an exact line and hangs up once it has been spoken (Agent 3's
+ * sayAndEndCall). Used for MDR's closing lines after an outcome is recorded:
+ * on the 2026-12-04 local test calls the model went straight from the
+ * outcome tool to endCall and skipped the closing, even when told to say it.
+ */
+export async function sayAndEndCall(controlUrl: string, content: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await fetch(controlUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.VAPI_API_KEY ?? ""}`,
+      },
+      body: JSON.stringify({ type: "say", content, endCallAfterSpoken: true }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      console.error(`[callControl] say failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error("[callControl] say request failed", err);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}

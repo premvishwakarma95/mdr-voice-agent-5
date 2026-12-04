@@ -19,7 +19,7 @@ import { RateConfirmationCallAttempt, RateConfirmationRequest } from "../db/mode
 import { isDuplicateCallId, resendRateConfirmationEmail, submitCallResult } from "../mdr/api.js";
 import { applyCallOutcome, buildCallSummary, mapToMdrCallStatus } from "./callOutcome.js";
 import { spokenEmail } from "./callVariables.js";
-import { endCallSilently } from "../vapi/callControl.js";
+import { endCallSilently, sayAndEndCall } from "../vapi/callControl.js";
 import { IVR_FAILURE_REASONS } from "../assistant/tools.js";
 import { MAX_CALL_ATTEMPTS } from "./cadence.js";
 import { isValidTimezone, wallClockToUtc } from "./callingWindow.js";
@@ -103,6 +103,21 @@ const alreadyFinal = (attempt: any) =>
     ? { ok: false, error: "already_recorded", message: `The outcome (${attempt.callResult}) is already recorded for this call. Just close the call.` }
     : null;
 
+/**
+ * Outcome recorded → the closing line. Our server speaks it word for word and
+ * ends the call (Live Call Control), so the model can't skip it. Without a
+ * control URL the model is told to say it and call endCall itself.
+ */
+async function closeWith(attempt: any, line: string): Promise<Record<string, unknown>> {
+  if (attempt?.controlUrl && (await sayAndEndCall(attempt.controlUrl, `${line} Have a great day.`))) {
+    return { ok: true, instruction: "Recorded. The system is saying the closing line and ending the call — say nothing and call no tool." };
+  }
+  return {
+    ok: true,
+    instruction: `Recorded. Now say this closing line: "${line}" Then call endCall. Don't say goodbye; the system does.`,
+  };
+}
+
 const needsConfirmation = (question: string, tool: string) => ({
   ok: false,
   error: "needs_confirmation",
@@ -149,7 +164,7 @@ async function markAccepted(params: any, ctx: Ctx) {
   ctx.attempt.outcomeNote = str(params?.note) || undefined;
   await ctx.attempt.save();
   await stopRequest(ctx, "Carrier accepted the shipment");
-  return { ok: true };
+  return closeWith(ctx.attempt, "Perfect, thank you. Once it's confirmed in your TMS system, dispatch can be finalized.");
 }
 
 async function logDecline(params: any, ctx: Ctx) {
@@ -163,7 +178,7 @@ async function logDecline(params: any, ctx: Ctx) {
   ctx.attempt.outcomeNote = str(params?.note) || undefined;
   await ctx.attempt.save();
   await stopRequest(ctx, `Declined: ${ctx.attempt.declineReason}`);
-  return { ok: true };
+  return closeWith(ctx.attempt, "Got it. I'll let the broker know so they can assign another carrier. Thanks for your time.");
 }
 
 async function logWrongContact(params: any, ctx: Ctx) {
@@ -171,7 +186,7 @@ async function logWrongContact(params: any, ctx: Ctx) {
   ctx.attempt.outcomeNote = str(params?.note) || undefined;
   await ctx.attempt.save();
   await stopRequest(ctx, "Wrong contact");
-  return { ok: true };
+  return closeWith(ctx.attempt, "Thank you, I'll update our records. Sorry to bother you.");
 }
 
 async function logFollowUp(params: any, { attempt }: Ctx) {
@@ -180,7 +195,10 @@ async function logFollowUp(params: any, { attempt }: Ctx) {
   attempt.callResult = "follow_up";
   attempt.outcomeNote = str(params?.note) || undefined;
   await attempt.save();
-  return { ok: true };
+  return closeWith(
+    attempt,
+    "No problem, I'll note that. When you're ready, you can confirm it in your TMS system with the link in the email. Thanks for your time."
+  );
 }
 
 async function scheduleCallback(params: any, { attempt }: Ctx) {
@@ -209,7 +227,10 @@ async function scheduleCallback(params: any, { attempt }: Ctx) {
   attempt.callbackAt = when;
   attempt.callbackReason = str(params?.reason) || undefined;
   await attempt.save();
-  return { ok: true, callbackAt: when.toISOString() };
+  return {
+    ...(await closeWith(attempt, "Got it, we'll call you back then. Thanks for your time.")),
+    callbackAt: when.toISOString(),
+  };
 }
 
 // ---------- phone menus (IVR), same rules as Agent 3 ----------
@@ -229,21 +250,36 @@ type IvrStep = {
   key_pressed: string;
   option_selected: string | null;
   confidence: number | null;
+  /** ms timestamp of the report (live reports only). */
+  at?: number;
 };
+
+// Reports this close together are pieces of the same menu, not new key
+// presses: on the 2026-12-04 local IVR test the model reported every chunk of
+// a menu it heard (keys it never pressed), the server counted each as a new
+// level and stopped one menu short of the dispatcher.
+const IVR_SAME_MENU_MS = 8_000;
 
 const normalizeMenu = (options: string[]) => options.map((o) => o.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
 
 async function reportIvrStep(params: any, { attempt }: Ctx) {
   const steps: IvrStep[] = [...((attempt.ivrSteps ?? []) as IvrStep[])];
   const options = Array.isArray(params?.menu_options) ? (params.menu_options as unknown[]).map(String) : [];
+  const now = Date.now();
+  // A report right after the previous one is the same menu (read in pieces):
+  // replace that step instead of counting a new level.
+  const last = steps[steps.length - 1];
+  if (last && typeof last.at === "number" && now - last.at < IVR_SAME_MENU_MS) steps.pop();
   const menuKey = normalizeMenu(options);
   const seen = steps.filter((st) => normalizeMenu(st.menu_options ?? []) === menuKey).length;
   steps.push({
-    level: Number(params?.level) || steps.length + 1,
+    // Our own count, not the model's: its level numbers drift with phantom reports.
+    level: steps.length + 1,
     menu_options: options,
     key_pressed: str(params?.key_pressed),
     option_selected: typeof params?.option_selected === "string" ? params.option_selected : null,
     confidence: typeof params?.confidence === "number" ? params.confidence : null,
+    at: now,
   });
   attempt.ivrSteps = steps;
   await attempt.save();
@@ -251,12 +287,9 @@ async function reportIvrStep(params: any, { attempt }: Ctx) {
   if (steps.length >= IVR_MAX_PRESSES || steps[steps.length - 1].level > IVR_MAX_DEPTH) {
     return { ok: false, stop: true, instruction: "Navigation limit reached — stop. Call reportIvrFailure with IVR_DEAD_END." };
   }
-  return {
-    ok: true,
-    instruction:
-      "If a person has spoken to you (a greeting such as the company name, \"dispatch\", \"how can I help?\"), give the " +
-      "introduction now, in full, with no filler first. Otherwise say nothing and keep listening for the next menu or a person.",
-  };
+  // No cue to introduce herself here: on the same test this line made her give
+  // the introduction to a menu. The prompt covers when a person comes on.
+  return { ok: true, instruction: "Noted. Say nothing and keep listening for the next menu or a person." };
 }
 
 async function reportIvrFailure(params: any, { attempt }: Ctx) {

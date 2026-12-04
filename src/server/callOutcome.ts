@@ -17,6 +17,11 @@ const NO_ANSWER_REASONS = new Set([
   "customer-busy",
   "twilio-reported-customer-misdialed",
   "call.ringing.sip-inbound-caller-hungup-before-call-connect",
+  // The phone rang but was never answered and the carrier's network then
+  // rejected the call (seen on the 2026-12-04 local test to an Indian mobile:
+  // ~48 s of ringing, then this reason). It never connected, so it is a no
+  // answer, not a dropped call. A truly invalid number lands here too.
+  "twilio-failed-to-connect-call",
 ]);
 
 const NORMAL_COMPLETION_REASONS = new Set([
@@ -137,11 +142,32 @@ function ivrSummary(attempt: HydratedDocument<any>): string {
  * text below is the fallback. No-answer / voicemail / phone-menu calls always
  * use the fixed text.
  */
+// Recorded notices played by the carrier's phone, not the carrier speaking.
+const RECORDED_NOTICE =
+  /\b(call|conversation)\b[^.?!]*\b(being|be|is)\b[^.?!]*\b(recorded|monitored)\b|\brecording\b/i;
+
+/**
+ * True when the carrier said anything besides a recorded notice. On the
+ * 2026-12-04 local test the carrier hung up during the introduction and the
+ * AI summary invented "Carrier confirmed identity" from the notice alone.
+ */
+const OUTCOME_RESULTS = new Set(["accepted", "declined", "wrong_contact", "callback", "follow_up"]);
+
+export function carrierSpoke(transcript: string | undefined): boolean {
+  return (transcript ?? "")
+    .split("\n")
+    .filter((line) => /^User:/i.test(line))
+    .flatMap((line) => line.replace(/^User:\s*/i, "").split(/(?<=[.?!])\s+/))
+    .some((sentence) => /\w/.test(sentence) && !RECORDED_NOTICE.test(sentence));
+}
+
 export function buildCallSummary(attempt: HydratedDocument<any>): string {
   const status = mapToMdrCallStatus(attempt);
   const ai = typeof attempt?.summary === "string" ? attempt.summary.trim() : "";
   const spoke = attempt?.status === "completed" && attempt?.callResult !== "ivr_failed";
-  if (ai && spoke && status !== "NO_ANSWER" && status !== "LEFT_VOICEMAIL") return ai;
+  // Outcome-tool calls always involved a real reply; otherwise check the transcript.
+  const heardCarrier = OUTCOME_RESULTS.has(attempt?.callResult) || carrierSpoke(attempt?.transcript);
+  if (ai && spoke && heardCarrier && status !== "NO_ANSWER" && status !== "LEFT_VOICEMAIL") return ai;
 
   const note = attempt?.outcomeNote ? ` Carrier said: "${attempt.outcomeNote}".` : "";
   const resent = attempt?.emailResentAt ? ` Rate confirmation email resent${attempt?.emailResentTo ? ` to ${attempt.emailResentTo}` : ""}.` : "";
@@ -164,8 +190,9 @@ export function buildCallSummary(attempt: HydratedDocument<any>): string {
       return "Left voicemail asking the carrier to confirm the shipment in their TMS system using the link in the email.";
     case "CALL_DROPPED":
     default:
-      return attempt?.status === "failed"
-        ? `Call failed (${attempt?.endedReason ?? "unknown reason"}).`
-        : "Call connected but ended before an outcome was reached.";
+      if (attempt?.status === "failed") return `Call failed (${attempt?.endedReason ?? "unknown reason"}).`;
+      return carrierSpoke(attempt?.transcript)
+        ? "Call connected but ended before an outcome was reached."
+        : "The call was answered but the carrier hung up before responding.";
   }
 }
