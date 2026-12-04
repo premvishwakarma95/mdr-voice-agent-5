@@ -26,6 +26,9 @@ const rateConfirmationRequestSchema = new Schema(
     broker: { type: Schema.Types.Mixed },
     carrier: { type: Schema.Types.Mixed },
     callbacks: { type: Schema.Types.Mixed },
+    // Subject of MDR's reminder email (not in the sample payload yet) — Everly
+    // says only its start to help the carrier find the email.
+    email_subject: String,
     // carrier.phone, copied out so dispatch doesn't dig through Mixed.
     phone: String,
     // Optional — not in MDR's payload today; used for the calling window if

@@ -7,15 +7,20 @@
  * Context (request, attempt) is never taken from the LLM — it's resolved
  * from message.call.id → RateConfirmationCallAttempt.vapiCallId.
  *
- * Tools (the exact set may change once the client's transcript arrives):
+ * Tools (flow from MDR's Everly call transcripts, 2026-12-03):
  *   resend_rate_confirmation_email → MDR API 2
  *   mark_shipment_accepted / log_decline / log_wrong_contact → final, stop calling
+ *   log_follow_up → FOLLOW_UP_REQUIRED, normal retry schedule
  *   schedule_callback → FOLLOW_UP_REQUIRED, next call at the carrier's time
+ *   reportIvrStep / reportIvrFailure → phone menu handling, copied from Agent 3
  */
 import type { HydratedDocument } from "mongoose";
 import { RateConfirmationCallAttempt, RateConfirmationRequest } from "../db/models/index.js";
 import { isDuplicateCallId, resendRateConfirmationEmail, submitCallResult } from "../mdr/api.js";
 import { applyCallOutcome, buildCallSummary, mapToMdrCallStatus } from "./callOutcome.js";
+import { spokenEmail } from "./callVariables.js";
+import { endCallSilently } from "../vapi/callControl.js";
+import { IVR_FAILURE_REASONS } from "../assistant/tools.js";
 import { MAX_CALL_ATTEMPTS } from "./cadence.js";
 import { isValidTimezone, wallClockToUtc } from "./callingWindow.js";
 import { getCallPrice } from "../twilio/calls.js";
@@ -64,8 +69,14 @@ async function dispatchTool(name: string, params: Record<string, any>, ctx: Ctx)
       return logDecline(params, ctx);
     case "log_wrong_contact":
       return logWrongContact(params, ctx);
+    case "log_follow_up":
+      return logFollowUp(params, ctx);
     case "schedule_callback":
       return scheduleCallback(params, ctx);
+    case "reportIvrStep":
+      return reportIvrStep(params, ctx);
+    case "reportIvrFailure":
+      return reportIvrFailure(params, ctx);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -85,6 +96,13 @@ async function stopRequest(ctx: Ctx, reason: string) {
   }
 }
 
+// Accepted / declined / wrong contact can't be overwritten by a softer outcome later in the call.
+const FINAL_RESULTS = new Set(["accepted", "declined", "wrong_contact"]);
+const alreadyFinal = (attempt: any) =>
+  FINAL_RESULTS.has(attempt?.callResult)
+    ? { ok: false, error: "already_recorded", message: `The outcome (${attempt.callResult}) is already recorded for this call. Just close the call.` }
+    : null;
+
 const needsConfirmation = (question: string, tool: string) => ({
   ok: false,
   error: "needs_confirmation",
@@ -98,7 +116,8 @@ const needsConfirmation = (question: string, tool: string) => ({
 async function resendEmail({ attempt }: Ctx) {
   // Once per call is enough — a second request just repeats where it went.
   if (attempt.emailResentAt) {
-    return { ok: true, alreadyResentThisCall: true, sentTo: attempt.emailResentTo ?? null };
+    const to = attempt.emailResentTo ?? null;
+    return { ok: true, alreadyResentThisCall: true, sentTo: to, sentToSpoken: to ? spokenEmail(to) : null };
   }
   try {
     const { sentTo } = await resendRateConfirmationEmail(attempt.uniqueId);
@@ -106,7 +125,7 @@ async function resendEmail({ attempt }: Ctx) {
     attempt.emailResentTo = sentTo ?? undefined;
     attempt.emailResendError = undefined;
     await attempt.save();
-    return { ok: true, sentTo };
+    return { ok: true, sentTo, sentToSpoken: sentTo ? spokenEmail(sentTo) : null };
   } catch (err) {
     attempt.emailResendError = (err as Error)?.message;
     await attempt.save();
@@ -115,15 +134,16 @@ async function resendEmail({ attempt }: Ctx) {
       ok: false,
       error: "resend_failed",
       message:
-        "MDR could not resend the email. You may try once more. If it fails again, tell the carrier there was a " +
-        "system issue and MDR's team will resend it shortly — never say it was sent.",
+        "MDR could not resend the email. You may try once more. If it fails again, never say it was sent: tell the " +
+        "carrier you couldn't resend it just now and MDR's team will make sure they get it, then CARRY ON with the call " +
+        "(ask whether they're able to take this shipment). Never end the call because of this.",
     };
   }
 }
 
 async function markAccepted(params: any, ctx: Ctx) {
   if (params?.confirmedByCarrier !== true) {
-    return needsConfirmation("Just to confirm, you're accepting this shipment and will sign the rate confirmation?", "mark_shipment_accepted");
+    return needsConfirmation("So you'll take this shipment and confirm it in your TMS system?", "mark_shipment_accepted");
   }
   ctx.attempt.callResult = "accepted";
   ctx.attempt.outcomeNote = str(params?.note) || undefined;
@@ -154,7 +174,18 @@ async function logWrongContact(params: any, ctx: Ctx) {
   return { ok: true };
 }
 
+async function logFollowUp(params: any, { attempt }: Ctx) {
+  const final = alreadyFinal(attempt);
+  if (final) return final;
+  attempt.callResult = "follow_up";
+  attempt.outcomeNote = str(params?.note) || undefined;
+  await attempt.save();
+  return { ok: true };
+}
+
 async function scheduleCallback(params: any, { attempt }: Ctx) {
+  const final = alreadyFinal(attempt);
+  if (final) return final;
   // Interpreted as wall-clock time in the zone this attempt used — never any
   // offset the LLM embedded (same rule as Agents 2 and 4).
   const raw = str(params?.callbackDateTime);
@@ -181,6 +212,145 @@ async function scheduleCallback(params: any, { attempt }: Ctx) {
   return { ok: true, callbackAt: when.toISOString() };
 }
 
+// ---------- phone menus (IVR), same rules as Agent 3 ----------
+
+const IVR_MAX_DEPTH = 4;
+const IVR_MAX_PRESSES = 6;
+// A first-menu failure earlier than this (since dialing) is premature: the
+// greeting / extension notice comes before any option is read out (Agent 3,
+// call 01a1a7f4).
+const IVR_MIN_SECONDS_BEFORE_FAILURE = 25;
+// Everly's own introduction is the proof that a person came on after the menu.
+const INTRO_SPOKEN = /AI:[^\n]*this is Everly/i;
+
+type IvrStep = {
+  level: number;
+  menu_options: string[];
+  key_pressed: string;
+  option_selected: string | null;
+  confidence: number | null;
+};
+
+const normalizeMenu = (options: string[]) => options.map((o) => o.toLowerCase().replace(/\s+/g, " ").trim()).sort().join("|");
+
+async function reportIvrStep(params: any, { attempt }: Ctx) {
+  const steps: IvrStep[] = [...((attempt.ivrSteps ?? []) as IvrStep[])];
+  const options = Array.isArray(params?.menu_options) ? (params.menu_options as unknown[]).map(String) : [];
+  const menuKey = normalizeMenu(options);
+  const seen = steps.filter((st) => normalizeMenu(st.menu_options ?? []) === menuKey).length;
+  steps.push({
+    level: Number(params?.level) || steps.length + 1,
+    menu_options: options,
+    key_pressed: str(params?.key_pressed),
+    option_selected: typeof params?.option_selected === "string" ? params.option_selected : null,
+    confidence: typeof params?.confidence === "number" ? params.confidence : null,
+  });
+  attempt.ivrSteps = steps;
+  await attempt.save();
+  if (seen >= 2) return { ok: false, stop: true, instruction: "This same menu has now repeated three times — stop. Call reportIvrFailure with IVR_LOOP." };
+  if (steps.length >= IVR_MAX_PRESSES || steps[steps.length - 1].level > IVR_MAX_DEPTH) {
+    return { ok: false, stop: true, instruction: "Navigation limit reached — stop. Call reportIvrFailure with IVR_DEAD_END." };
+  }
+  return {
+    ok: true,
+    instruction:
+      "If a person has spoken to you (a greeting such as the company name, \"dispatch\", \"how can I help?\"), give the " +
+      "introduction now, in full, with no filler first. Otherwise say nothing and keep listening for the next menu or a person.",
+  };
+}
+
+async function reportIvrFailure(params: any, { attempt }: Ctx) {
+  const reason = str(params?.reason);
+  const startedMs = attempt.startedAt ? new Date(attempt.startedAt).getTime() : NaN;
+  const elapsed = Number.isFinite(startedMs) ? (Date.now() - startedMs) / 1000 : Infinity;
+  if (
+    (reason === "IVR_NO_MATCH" || reason === "IVR_DEAD_END") &&
+    (attempt.ivrSteps ?? []).length === 0 &&
+    elapsed < IVR_MIN_SECONDS_BEFORE_FAILURE
+  ) {
+    console.warn(`reportIvrFailure: ${attempt.vapiCallId} ${reason} after ${elapsed.toFixed(0)}s with no options heard — refused, keep listening`);
+    return {
+      ok: false,
+      instruction:
+        "Not yet — the menu has not finished and its options may still be coming (the greeting or an extension notice " +
+        "is not the menu). Say nothing, keep listening until the options (\"press 1 …\") have been read, and only then, " +
+        "if none fits, call reportIvrFailure again.",
+    };
+  }
+  attempt.ivrFailureReason = (IVR_FAILURE_REASONS as readonly string[]).includes(reason) ? reason : "IVR_DEAD_END";
+  if (!FINAL_RESULTS.has(attempt.callResult)) attempt.callResult = "ivr_failed";
+  await attempt.save();
+  if (attempt.controlUrl) {
+    await endCallSilently(attempt.controlUrl);
+    return { ok: true, instruction: "Recorded. The call is ending — say nothing." };
+  }
+  return { ok: true, instruction: "Recorded. Say nothing and call endCall now." };
+}
+
+/**
+ * Keys pressed with Vapi's built-in dtmf tool never reach our webhook; read
+ * them (and the menu text just before each one) from the end-of-call message
+ * log — authoritative, unlike reportIvrStep, which the model sometimes skips.
+ */
+function deriveIvrStepsFromMessages(messages: Array<Record<string, any>> | undefined): IvrStep[] {
+  const steps: IvrStep[] = [];
+  let lastHeard = "";
+  for (const m of messages ?? []) {
+    if (m?.role === "user" && typeof m?.message === "string") lastHeard = m.message.trim();
+    for (const t of m?.toolCalls ?? []) {
+      if (t?.function?.name !== "dtmf") continue;
+      let keys = "";
+      try {
+        const a = typeof t.function.arguments === "string" ? JSON.parse(t.function.arguments) : t.function.arguments;
+        keys = String(a?.keys ?? "");
+      } catch {
+        /* unreadable arguments: keep empty */
+      }
+      steps.push({
+        level: steps.length + 1,
+        menu_options: lastHeard ? [lastHeard.slice(0, 300)] : [],
+        key_pressed: keys,
+        option_selected: null,
+        confidence: null,
+      });
+    }
+  }
+  return steps;
+}
+
+function applyIvrFromReport(attempt: any, message: any) {
+  const derived = deriveIvrStepsFromMessages(message?.artifact?.messages);
+  if (derived.length > 0) {
+    const reported = (attempt.ivrSteps ?? []) as IvrStep[];
+    attempt.ivrSteps = derived.map((d, i) => {
+      const r = reported[i];
+      const same = r && r.key_pressed === d.key_pressed;
+      return {
+        level: i + 1,
+        menu_options: same && r.menu_options?.length ? r.menu_options : d.menu_options,
+        key_pressed: d.key_pressed,
+        option_selected: same ? r.option_selected : null,
+        confidence: same ? r.confidence : null,
+      };
+    });
+  }
+  // A menu was navigated but no person ever came on (hold messages, then the
+  // line dropped): treat as an IVR failure, not a dropped conversation.
+  const transcript: string = message?.artifact?.transcript ?? message?.transcript ?? "";
+  if (
+    (attempt.ivrSteps ?? []).length > 0 &&
+    !attempt.ivrFailureReason &&
+    message?.endedReason !== "voicemail" &&
+    !INTRO_SPOKEN.test(transcript)
+  ) {
+    attempt.ivrFailureReason = "IVR_NO_ANSWER";
+    console.warn(`end-of-call-report: ${message?.call?.id} menu navigated but no person came on — IVR_NO_ANSWER`);
+  }
+  if (attempt.ivrFailureReason && !FINAL_RESULTS.has(attempt.callResult) && attempt.callResult !== "callback" && attempt.callResult !== "follow_up") {
+    attempt.callResult = "ivr_failed";
+  }
+}
+
 // ---------- end of call ----------
 
 export async function handleEndOfCallReport(message: any) {
@@ -195,6 +365,7 @@ export async function handleEndOfCallReport(message: any) {
   // Vapi's private R2 path — that one is kept separately for debugging only.
   const rawRecordingUrl: string | undefined = message?.artifact?.recording?.stereoUrl ?? message?.artifact?.recordingUrl;
   attempt.rawRecordingUrl = rawRecordingUrl;
+  applyIvrFromReport(attempt, message);
   applyCallOutcome(attempt, {
     endedReason: message?.endedReason,
     transcript: message?.artifact?.transcript,
@@ -226,7 +397,8 @@ export async function handleEndOfCallReport(message: any) {
         call_id: vapiCallId,
         call_status: callStatus,
         call_attempt: attempt.attemptNumber,
-        call_duration_seconds: attempt.durationSeconds ?? 0,
+        // MDR: NO_ANSWER is reported with 0 seconds.
+        call_duration_seconds: callStatus === "NO_ANSWER" && attempt.status === "no_answer" ? 0 : attempt.durationSeconds ?? 0,
         call_summary: buildCallSummary(attempt),
         recording_url: recordingUrl,
         called_at: message?.startedAt ?? attempt.startedAt?.toISOString(),
@@ -237,6 +409,8 @@ export async function handleEndOfCallReport(message: any) {
         call_result: attempt.callResult,
         ended_reason: attempt.endedReason,
         callback_at: attempt.callbackAt?.toISOString(),
+        ivr_failure_reason: attempt.ivrFailureReason,
+        ivr_keys_pressed: attempt.ivrSteps?.length ? attempt.ivrSteps.map((st: any) => st.key_pressed).join(", ") : undefined,
         email_resent: attempt.emailResentAt ? true : undefined,
         vapi_cost: attempt.vapiCost,
         twilio_cost: attempt.twilioCost,

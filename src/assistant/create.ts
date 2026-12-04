@@ -8,21 +8,30 @@
  * hooks, speaking plans, timeouts, recording) is copied as-is from Agent 2's
  * live staging assistant (verified against Vapi on 2026-11-04) — see Agent 2's
  * src/assistant/create.ts for the full history/reasoning behind each value.
- * Only the prompt (prompt.ts) and tools (tools.ts) differ for Agent 5 (settings identical to Agent 4).
+ * Only the prompt (prompt.ts) and tools (tools.ts) differ for Agent 5, plus
+ * these changes (2026-12-04, MDR's transcripts + IVR):
+ *  - opening like Agent 3: "Hello." spoken first (assistant-speaks-first, caller
+ *    can interrupt it), so a phone menu can be heard before the introduction;
+ *  - voicemail detection = Agent 3's ("google", later and fewer checks) — the
+ *    "vapi" detector took "this call is now being recorded" for a voicemail;
+ *  - endCallMessage "Have a great day." (closing lines in prompt.ts don't say it);
+ *  - Vapi's AI summary turned on with MDR-style instructions → call_summary.
  *
  * After running, re-read the assistant from Vapi (GET /assistant/<id>) and
  * check name, server.url and every tool's server.url — Agent 2's server once
  * silently failed to apply a change on the first attempt.
  */
 import { vapi, VapiError } from "../vapi/client.js";
-import { VOICEMAIL_MESSAGE, SYSTEM_PROMPT } from "./prompt.js";
+import { END_CALL_MESSAGE, FIRST_MESSAGE, SUMMARY_PROMPT, VOICEMAIL_MESSAGE, SYSTEM_PROMPT } from "./prompt.js";
 import { TOOLS, serverConfig } from "./tools.js";
 
 const assistantPayload = {
   // Dashboard label only — never spoken on calls.
   name: process.env.AGENT_NAME ?? "Agent 5",
-  firstMessage: "",
-  firstMessageMode: "assistant-waits-for-user",
+  firstMessage: FIRST_MESSAGE,
+  firstMessageMode: "assistant-speaks-first",
+  // Agent 3: a person who says "Hello" at the same moment as our "Hello." is heard.
+  firstMessageInterruptionsEnabled: true,
   // Agent 5 differs from Agent 4 here only: the carrier may read the rate
   // confirmation while Everly holds, so silence is allowed longer (180 s vs
   // 60 s) and the nudge is hold-friendly and fires every 45 s instead of once.
@@ -35,9 +44,12 @@ const assistantPayload = {
     },
   ],
   voicemailMessage: VOICEMAIL_MESSAGE,
+  // Agent 3's settings (2026-10-30): "google" judges the words, so a phone
+  // saying "this call is now being recorded" or a late "Hello?" isn't taken
+  // for a voicemail greeting.
   voicemailDetection: {
-    provider: "vapi",
-    backoffPlan: { startAtSeconds: 2, frequencySeconds: 2.5, maxRetries: 5 },
+    provider: "google",
+    backoffPlan: { maxRetries: 3, startAtSeconds: 6, frequencySeconds: 5 },
     beepMaxAwaitSeconds: 20,
   },
   // LLM
@@ -73,7 +85,7 @@ const assistantPayload = {
     voiceSeconds: 0.2,
     backoffSeconds: 1,
   },
-  endCallMessage: "Thank you for your time today. Have a great rest of your day.",
+  endCallMessage: END_CALL_MESSAGE,
   maxDurationSeconds: 900,
   // Explicitly [] (not omitted) — Vapi's PATCH leaves omitted fields unchanged.
   endCallPhrases: [],
@@ -81,9 +93,19 @@ const assistantPayload = {
     recordingEnabled: true,
     transcriptPlan: { enabled: true },
   },
-  // Set on Agent 2's live assistant (not in its create.ts) — copied to match.
+  // AI summary in MDR's call_summary style (used for calls where Everly spoke
+  // with someone; fixed text otherwise — see callOutcome.ts).
   analysisPlan: {
-    summaryPlan: { enabled: false },
+    summaryPlan: {
+      enabled: true,
+      messages: [
+        { role: "system", content: SUMMARY_PROMPT },
+        {
+          role: "user",
+          content: "Here is the transcript:\n\n{{transcript}}\n\nHere is the ended reason of the call:\n\n{{endedReason}}\n\n",
+        },
+      ],
+    },
     successEvaluationPlan: { enabled: false },
   },
   // Includes server.secret when VAPI_SERVER_SECRET is set (checked in index.ts).

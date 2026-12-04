@@ -2,9 +2,8 @@ import { vapi } from "./client.js";
 
 /**
  * Places a real outbound call. firstMessage/voicemailMessage are per-call
- * overrides built server-side (callVariables.ts) — a non-empty firstMessage
- * override IS spoken even under firstMessageMode "assistant-waits-for-user"
- * (confirmed on Agent 2, 2026-08-21).
+ * overrides (prompt.ts / callVariables.ts). The response's monitor.controlUrl
+ * is Vapi's Live Call Control URL for this call (see callControl.ts).
  */
 export async function createOutboundCall(params: {
   assistantId: string;
@@ -14,7 +13,7 @@ export async function createOutboundCall(params: {
   firstMessage?: string;
   voicemailMessage?: string;
 }) {
-  return vapi.post<{ id: string }>("/call", {
+  return vapi.post<{ id: string; monitor?: { controlUrl?: string; listenUrl?: string } }>("/call", {
     assistantId: params.assistantId,
     phoneNumberId: params.phoneNumberId,
     customer: { number: params.customerNumber },

@@ -31,7 +31,8 @@ import { RateConfirmationRequest, RateConfirmationCallAttempt } from "../db/mode
 import { checkCarrierResponded } from "../mdr/api.js";
 import { computeAttemptSchedule, MAX_CALL_ATTEMPTS } from "./cadence.js";
 import { isWithinCallingWindow } from "./callingWindow.js";
-import { buildCallVariables, buildFirstMessage, buildVoicemailMessage, resolveTimezone } from "./callVariables.js";
+import { buildCallVariables, buildVoicemailMessage, resolveTimezone } from "./callVariables.js";
+import { FIRST_MESSAGE } from "../assistant/prompt.js";
 import { createOutboundCall, toE164 } from "../vapi/calls.js";
 import { env } from "../config/env.js";
 import { requireApiKey } from "./auth.js";
@@ -286,10 +287,12 @@ export async function processRequest(
       phoneNumberId: env.vapiPhoneNumberId,
       customerNumber: phone,
       variableValues,
-      firstMessage: buildFirstMessage(payload, timezone),
+      firstMessage: FIRST_MESSAGE,
       voicemailMessage: buildVoicemailMessage(payload),
     });
     attempt.vapiCallId = call.id;
+    // Live Call Control URL — lets the server hang up an IVR dead end silently.
+    attempt.controlUrl = call.monitor?.controlUrl ?? undefined;
     await attempt.save();
     push({ outcome: "dialed", attemptNumber: nextAttemptNumber, vapiCallId: call.id, isCallback });
   } catch (err) {

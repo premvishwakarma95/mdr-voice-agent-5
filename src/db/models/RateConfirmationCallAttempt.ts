@@ -23,6 +23,8 @@ const callAttemptSchema = new Schema(
     // Timezone used for the calling window/greeting on this attempt.
     timezone: String,
     phoneDialed: String,
+    // Vapi Live Call Control URL (call.monitor.controlUrl) — used to hang up an IVR dead end.
+    controlUrl: String,
 
     status: {
       type: String,
@@ -34,7 +36,9 @@ const callAttemptSchema = new Schema(
     // Set by tool calls mid-call; filled in by end-of-call if no tool fired.
     callResult: {
       type: String,
-      enum: ["accepted", "declined", "callback", "wrong_contact", "connected", "voicemail"],
+      // follow_up: carrier needs time (no set callback time) -> FOLLOW_UP_REQUIRED.
+      // ivr_failed: stuck in a phone menu, never reached a person -> NO_ANSWER.
+      enum: ["accepted", "declined", "callback", "follow_up", "wrong_contact", "connected", "voicemail", "ivr_failed"],
     },
     outcomeNote: String,
     declineReason: String,
@@ -47,6 +51,11 @@ const callAttemptSchema = new Schema(
     emailResentAt: Date,
     emailResentTo: String,
     emailResendError: String,
+
+    // Phone menu (IVR), same as Agent 3: one entry per key pressed, and why
+    // navigation gave up (IVR_NO_MATCH / IVR_DEAD_END / IVR_LOOP / IVR_NO_ANSWER).
+    ivrSteps: { type: [Schema.Types.Mixed], default: undefined },
+    ivrFailureReason: String,
 
     // End-of-call artifacts
     transcript: String,

@@ -38,6 +38,7 @@ export function extractRequest(body: any) {
       broker: p?.broker ?? null,
       carrier: p?.carrier ?? null,
       callbacks: p?.callbacks ?? null,
+      ...(p?.email_subject || body?.email_subject ? { email_subject: String(p?.email_subject ?? body?.email_subject) } : {}),
       phone: p?.carrier?.phone != null ? String(p.carrier.phone) : null,
       ...(p?.carrier?.timezone || p?.timezone ? { timezone: p?.carrier?.timezone ?? p?.timezone } : {}),
     },

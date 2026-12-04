@@ -86,8 +86,10 @@ export function applyCallOutcome(
 /**
  * Our outcome → MDR call_status:
  *   accepted → SHIPMENT_ACCEPTED, declined → SHIPMENT_DECLINED,
- *   wrong_contact → WRONG_CONTACT, callback → FOLLOW_UP_REQUIRED,
- *   no answer → NO_ANSWER, voicemail → LEFT_VOICEMAIL.
+ *   wrong_contact → WRONG_CONTACT, callback / follow_up → FOLLOW_UP_REQUIRED,
+ *   no answer → NO_ANSWER, voicemail → LEFT_VOICEMAIL,
+ *   stuck in a phone menu (ivr_failed) → NO_ANSWER (MDR has no IVR status;
+ *   pending their answer — the summary says it was a phone menu).
  *   Spoke but no outcome tool: FOLLOW_UP_REQUIRED if the email was resent
  *   (a real conversation happened), else CALL_DROPPED. A failed call → CALL_DROPPED.
  */
@@ -100,7 +102,10 @@ export function mapToMdrCallStatus(attempt: HydratedDocument<any>): MdrCallStatu
     case "wrong_contact":
       return "WRONG_CONTACT";
     case "callback":
+    case "follow_up":
       return "FOLLOW_UP_REQUIRED";
+    case "ivr_failed":
+      return "NO_ANSWER";
   }
   if (attempt?.status === "no_answer") return "NO_ANSWER";
   if (attempt?.status === "voicemail") return "LEFT_VOICEMAIL";
@@ -108,25 +113,55 @@ export function mapToMdrCallStatus(attempt: HydratedDocument<any>): MdrCallStatu
   return "CALL_DROPPED";
 }
 
-/** Human-readable call_summary for MDR's call-result. */
+const IVR_REASON_TEXT: Record<string, string> = {
+  IVR_NO_MATCH: "no option on the menu fit a call about a shipment",
+  IVR_DEAD_END: "the menu led to a dead end",
+  IVR_LOOP: "the menu kept repeating",
+  IVR_NO_ANSWER: "no person came on the line after the menu",
+};
+
+function ivrSummary(attempt: HydratedDocument<any>): string {
+  const steps = (attempt?.ivrSteps ?? []) as Array<{ key_pressed?: string }>;
+  const why = IVR_REASON_TEXT[attempt?.ivrFailureReason ?? ""] ?? "no suitable option was found";
+  const path = steps.length
+    ? `Pressed ${steps.map((st) => st.key_pressed).join(", ")} through ${steps.length} menu level${steps.length === 1 ? "" : "s"}`
+    : "No key was pressed";
+  return `Reached an automated phone menu, not a person. ${path}, but ${why}, so the call was ended. Nothing was discussed with the carrier.`;
+}
+
+/**
+ * call_summary for MDR's call-result. For calls where Everly spoke with
+ * someone, Vapi's AI summary (analysisPlan.summaryPlan in create.ts, written
+ * in MDR's style: email resent?, decision and reason, questions asked, rate
+ * requests, what was covered before a drop) is used when present; the fixed
+ * text below is the fallback. No-answer / voicemail / phone-menu calls always
+ * use the fixed text.
+ */
 export function buildCallSummary(attempt: HydratedDocument<any>): string {
+  const status = mapToMdrCallStatus(attempt);
+  const ai = typeof attempt?.summary === "string" ? attempt.summary.trim() : "";
+  const spoke = attempt?.status === "completed" && attempt?.callResult !== "ivr_failed";
+  if (ai && spoke && status !== "NO_ANSWER" && status !== "LEFT_VOICEMAIL") return ai;
+
   const note = attempt?.outcomeNote ? ` Carrier said: "${attempt.outcomeNote}".` : "";
   const resent = attempt?.emailResentAt ? ` Rate confirmation email resent${attempt?.emailResentTo ? ` to ${attempt.emailResentTo}` : ""}.` : "";
-  switch (mapToMdrCallStatus(attempt)) {
+  switch (status) {
     case "SHIPMENT_ACCEPTED":
-      return `Carrier accepted the shipment and will sign the rate confirmation.${note}${resent}`;
+      return `Carrier accepted the shipment and will confirm it in their TMS system.${note}${resent}`;
     case "SHIPMENT_DECLINED":
       return `Carrier declined the shipment${attempt?.declineReason ? ` (${String(attempt.declineReason).replace(/_/g, " ")})` : ""}.${note}${resent}`;
     case "WRONG_CONTACT":
       return `Wrong person or number.${note}`;
     case "FOLLOW_UP_REQUIRED":
-      return attempt?.callResult === "callback"
-        ? `Carrier asked for a follow-up call${attempt?.callbackAt ? ` at ${new Date(attempt.callbackAt).toISOString()}` : ""}${attempt?.callbackReason ? ` (${attempt.callbackReason})` : ""}.${resent}`
-        : `Spoke with the carrier; no final decision yet.${resent}`;
+      if (attempt?.callResult === "callback") {
+        return `Carrier asked for a follow-up call${attempt?.callbackAt ? ` at ${new Date(attempt.callbackAt).toISOString()}` : ""}${attempt?.callbackReason ? ` (${attempt.callbackReason})` : ""}.${resent}`;
+      }
+      if (attempt?.callResult === "follow_up") return `Carrier needs more time before deciding.${note}${resent}`;
+      return `Spoke with the carrier; no final decision yet.${resent}`;
     case "NO_ANSWER":
-      return "No answer.";
+      return attempt?.callResult === "ivr_failed" ? ivrSummary(attempt) : "No answer.";
     case "LEFT_VOICEMAIL":
-      return "Left a voicemail.";
+      return "Left voicemail asking the carrier to confirm the shipment in their TMS system using the link in the email.";
     case "CALL_DROPPED":
     default:
       return attempt?.status === "failed"
