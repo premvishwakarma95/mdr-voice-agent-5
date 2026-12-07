@@ -1,29 +1,41 @@
 # mdr-voice-agent-5
 
-MDR Agent 5 — carrier **rate confirmation reminder** voice agent (Vapi + orchestration service).
+MDR Agent 5 — carrier **rate confirmation alert** voice agent (Vapi + orchestration service).
+
+A one-way alert: Everly tells the carrier about the shipment and that the rate confirmation email from
+their TMS company isn't confirmed yet, then ends the call. She doesn't ask for a decision.
 
 Same setup as Agent 4 (Vapi assistant "Everly", same Twilio number / Vapi phone number, same MongoDB,
-instant first call from the webhook, 5-minute cron for follow-ups, 4 attempts, calling window,
-callbacks, signed recording links, Twilio cost lookup). What differs is the task and MDR's API:
-see `Voice_Team_API_Guide_Rate_Confirmation_Call.pdf`.
+instant first call from the webhook, 5-minute cron for retries, calling window, signed recording
+links, Twilio cost lookup). What differs is the task and MDR's API: see MDR's "Voice Team API Guide –
+Rate Confirmation Alert Call" and "Everly Call Transcripts – Rate Confirmation Alert" (2026-12-07).
 
 ## Flow
 
-1. MDR POSTs a call request to **`/webhooks/mdr/capture`** (keyed by `unique_id`; carrier phone in `carrier.phone`).
+1. MDR POSTs a call request to **`/webhooks/mdr/capture`** (keyed by `unique_id`; carrier phone in
+   `carrier.phone`; the TMS company in `quote.tms_company_name`, "TMS Company" when missing).
 2. Before every dial: **API 1** `GET /rate-confirmation-call/{unique_id}/responded` — dial only if `should_call` is true.
-3. During the call, if the carrier asks for the email again: **API 2** `POST .../resend-email` (tool `resend_rate_confirmation_email`).
-4. After every call: **API 3** `POST .../call-result` with `call_id` (Vapi call id), `call_status`, attempt, duration, summary, recording URL, transcript.
-5. Follow-ups (no answer, voicemail, dropped, needs time, callback, phone menu) come from the cron: 2nd call +1 h, 3rd +2 h, 4th next business morning.
+3. After every call: **API 2** `POST .../call-result` with `call_id` (Vapi call id), `call_status`, attempt, duration, summary, recording URL, transcript.
+4. Retries (no answer, voicemail, dropped, phone menu) come from the cron: 2nd call +1 h, 3rd +2 h.
+   At most **3 attempts** per request.
 
-Outcome → MDR `call_status`: accepted → `SHIPMENT_ACCEPTED`, declined → `SHIPMENT_DECLINED`, needs time /
-callback → `FOLLOW_UP_REQUIRED`, wrong number → `WRONG_CONTACT`, `NO_ANSWER`, `LEFT_VOICEMAIL`, stuck in a
-phone menu → `NO_ANSWER` (summary says so; pending MDR's answer), otherwise `CALL_DROPPED`.
-`NO_ANSWER` also covers a call that rang but was rejected by the carrier's network
-(`twilio-failed-to-connect-call`); it is sent with 0 seconds.
-`call_summary` is Vapi's AI summary (MDR's style) for calls where the carrier actually said something;
-fixed text otherwise (no answer, voicemail, phone menu, or only a recorded notice such as "this call is
-being recorded" before the hang-up: "The call was answered but the carrier hung up before responding.").
-Accepted / declined / wrong contact / `should_call=false` / 4 attempts stop further calls.
+Outcome → MDR `call_status` (MDR's five):
+
+| Situation | `call_status` | Calls |
+|---|---|---|
+| The carrier heard the alert, whatever they said (tool `alert_delivered`, or the alert is in the transcript when they hung up right after it) | `CALL_ANSWERED` | stop |
+| Wrong person or number (tool `log_wrong_contact`) | `WRONG_CONTACT` | stop |
+| No pickup, or the call rang but the network rejected it (`twilio-failed-to-connect-call`); 0 seconds | `NO_ANSWER` | retry |
+| Stuck in a phone menu (summary says so) | `NO_ANSWER` | retry |
+| Voicemail (MDR's message) | `LEFT_VOICEMAIL` | retry |
+| Picked up, but the line cut off before the alert was finished | `CALL_DROPPED` | retry |
+
+No accept / decline / callback: "we can't cover it" or "call me later" is still `CALL_ANSWERED`, with
+what they said in the summary. Nothing is ever resent.
+`call_summary` is Vapi's AI summary in MDR's style ("Alert given. Carrier acknowledged.") for calls
+where the carrier actually said something; fixed text otherwise (no answer, voicemail, phone menu, or
+only a recorded notice such as "this call is being recorded" before the hang-up).
+`CALL_ANSWERED`, `WRONG_CONTACT`, `should_call=false` or 3 attempts stop further calls.
 
 ## Endpoints
 
@@ -61,19 +73,24 @@ npm run server:dev
 
 ## Script
 
-From MDR's "Everly Call Transcripts – Carrier Rate Confirmation Reminder" (2026-12-03), used as a guide:
-Everly says "Hello." first (like Agent 3), introduces herself once a person answers, gives the shipment,
-checks the email (resend if needed), holds while they look, then asks whether they're able to take the
-shipment. Carriers confirm in their TMS system with the link in the email.
-Every spoken value (shipment number, cities, equipment, weight, rate, email) is built in
-`src/server/callVariables.ts`; the wording is in `src/assistant/prompt.ts`. We say "shipment", never "load".
+From MDR's "Everly Call Transcripts – Rate Confirmation Alert" (2026-12-07), used as a guide:
+Everly says "Hello." first (like Agent 3), then once a person answers: "Hi, this is Everly, an AI
+assistant calling from MDR on behalf of {broker}. Am I speaking with {carrier}?", then the alert:
+"This is a quick alert about shipment {number}, {origin city} to {destination city}: a {equipment},
+{weight}, at {rate}. You should have received a rate confirmation email for it from {TMS company}, and
+it isn't confirmed yet. If you've already confirmed it, please ignore this call."
+She answers shipment questions from the request (reference #, container #, MBOL, commodity, lane,
+weight, rate). Rate changes, charges or anything she doesn't have: "I'm only calling with an alert…
+please reach out to {broker} directly." Didn't get the email: check with the TMS company or spam, or
+contact the broker. Every spoken value is built in `src/server/callVariables.ts`; the wording is in
+`src/assistant/prompt.ts`. We say "shipment", never "load".
 
 **Closing lines.** Everly records the outcome with a tool and says nothing herself; the server then
-speaks MDR's closing line plus "Have a great day." and ends the call through Vapi Live Call Control
+speaks the closing ("Thank you for your time. Have a great day." / for a wrong number "I'm sorry about
+that. Thank you, and have a good day.") and ends the call through Vapi Live Call Control
 (`call.monitor.controlUrl`, saved on the attempt at dial time; `src/vapi/callControl.ts`). If that
-fails, the tool result gives her the exact line to say before `endCall`. Tools define their own
-start message (silent, or "One moment." for the resend), so Vapi's default "This will just take a
-sec." filler is never spoken.
+fails, the tool result gives her the exact line to say before `endCall`. Every tool has a silent
+start message, so Vapi's default "This will just take a sec." filler is never spoken.
 
 **Phone menus (IVR)**, like Agent 3: `dtmf` (Vapi's keypad tool), `reportIvrStep` after each key press,
 `reportIvrFailure` when no option fits / dead end / loop; the server then hangs up silently. Limits:
@@ -87,7 +104,7 @@ from the reports.
 Test changes with live calls before deploying to staging:
 
 1. Run a local MongoDB and a fake MDR API (answers `/responded` with `should_call: true`, accepts
-   `resend-email` and `call-result`), and expose the server with a tunnel (e.g. ngrok).
+   `call-result`), and expose the server with a tunnel (e.g. ngrok).
 2. Start the server with env overrides only (no code changes): `MONGODB_URI` (local DB),
    `MDR_API_BASE_URL` (fake MDR), `ORCHESTRATION_WEBHOOK_URL` (tunnel URL + `/vapi/tool-calls`),
    `DISPATCH_CRON_ENABLED=false`.

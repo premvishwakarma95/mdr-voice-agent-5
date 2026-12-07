@@ -3,18 +3,17 @@
  *   - Attempt 1 is placed instantly from MDR's webhook (mdrWebhook.ts calls
  *     processRequest for that one request), with no calling-window gate.
  *   - The cron cycle (index.ts, every 5 min) only picks requests that are not
- *     stopped AND already have at least one attempt — attempts 2-4 and
- *     callbacks. A request with zero attempts belongs to the webhook, so the
- *     two never process a new request concurrently. Cron dials are
- *     calling-window gated, except carrier-requested callbacks.
+ *     stopped AND already have at least one attempt — attempts 2-3. A request
+ *     with zero attempts belongs to the webhook, so the two never process a
+ *     new request concurrently. Cron dials are calling-window gated.
+ *     (No callbacks: the alert call never books one, MDR 2026-12-07.)
  *   - POST /dispatch/run (API key; ?dryRun=true) runs the same cron cycle.
  *
  * processRequest, in order:
  *   1. Webhook path only: MDR /responded up front (a re-sent webhook may
  *      need to lift an MDR-only stop even when nothing is due).
- *   2. Next attempt number from existing attempts; max MAX_CALL_ATTEMPTS (4).
- *   3. Due time: the callback time if the last attempt booked one, else the
- *      cadence. Attempt 1 from the webhook and callbacks skip the window.
+ *   2. Next attempt number from existing attempts; max MAX_CALL_ATTEMPTS (3).
+ *   3. Due time from the cadence. Attempt 1 from the webhook skips the window.
  *   4. At most MAX_DIALS_PER_CYCLE real dials per cron cycle (checked before
  *      asking MDR, so deferred requests cost no MDR request).
  *   5. Cron path: MDR /responded right before dialing (MDR rule: "before
@@ -30,6 +29,7 @@ import { Router } from "express";
 import { RateConfirmationRequest, RateConfirmationCallAttempt } from "../db/models/index.js";
 import { checkCarrierResponded } from "../mdr/api.js";
 import { computeAttemptSchedule, MAX_CALL_ATTEMPTS } from "./cadence.js";
+import { STOPPING_RESULTS } from "./callOutcome.js";
 import { isWithinCallingWindow } from "./callingWindow.js";
 import { buildCallVariables, buildVoicemailMessage, resolveTimezone } from "./callVariables.js";
 import { FIRST_MESSAGE } from "../assistant/prompt.js";
@@ -41,8 +41,12 @@ export const dispatchRouter = Router();
 
 type Result = Record<string, unknown>;
 
-/** Call results that end outreach for this request — never dial again after one. */
-export const FINAL_RESULTS = new Set(["accepted", "declined", "wrong_contact"]);
+/**
+ * Call results that end outreach for this request — never dial again after
+ * one. accepted / declined are from the earlier reminder script; requests
+ * that still carry them must not be called again either.
+ */
+export const FINAL_RESULTS = new Set([...STOPPING_RESULTS, "accepted", "declined"]);
 
 /**
  * Prefix for stops that came from MDR's /responded. Unlike our own stops,
@@ -162,7 +166,7 @@ export async function processRequest(
   const attempts = await RateConfirmationCallAttempt.find({ uniqueId: id }).sort({ attemptNumber: 1 });
   const last = attempts[attempts.length - 1];
   const nextAttemptNumber = attempts.length + 1;
-  const isCallback = Boolean(last?.callbackAt);
+  const isCallback = false;
   const cap = MAX_CALL_ATTEMPTS;
 
   // Safety net: a final outcome already stops the request in the tool
@@ -203,13 +207,11 @@ export async function processRequest(
   const timezone = resolveTimezone(request);
   let scheduledFor: Date;
   try {
-    scheduledFor = isCallback
-      ? (last!.callbackAt as Date)
-      : computeAttemptSchedule({
-          attemptNumber: nextAttemptNumber,
-          timezone,
-          previousAttemptAt: last?.startedAt ?? last?.createdAt,
-        });
+    scheduledFor = computeAttemptSchedule({
+      attemptNumber: nextAttemptNumber,
+      timezone,
+      previousAttemptAt: last?.startedAt ?? last?.createdAt,
+    });
   } catch (err) {
     push({ outcome: "cadence_computation_error", attemptNumber: nextAttemptNumber, error: (err as Error)?.message });
     return;
@@ -221,7 +223,7 @@ export async function processRequest(
     return;
   }
   const instantFirstCall = nextAttemptNumber === 1 && opts.fromWebhook === true;
-  if (!instantFirstCall && !isCallback && !isWithinCallingWindow(timezone, now)) {
+  if (!instantFirstCall && !isWithinCallingWindow(timezone, now)) {
     push({ outcome: "outside_calling_window", timezone });
     return;
   }
@@ -280,7 +282,6 @@ export async function processRequest(
     const variableValues = buildCallVariables(payload, timezone, {
       attemptNumber: nextAttemptNumber,
       isFinalAttempt: nextAttemptNumber >= cap,
-      callback: isCallback ? { reason: last?.callbackReason } : null,
     });
     const call = await createOutboundCall({
       assistantId: process.env.EVERLY_ASSISTANT_ID as string,

@@ -1,7 +1,8 @@
 /**
- * MDR Agent 5 endpoints — "Voice Team API Guide – Carrier Rate Confirmation
- * Reminder Voice Call Follow-up" (Voice_Team_API_Guide_Rate_Confirmation_Call.pdf).
- * All three are keyed by the unique_id MDR sent in its webhook.
+ * MDR Agent 5 endpoints — "Voice Team API Guide – Rate Confirmation Alert
+ * Call" (2026-12-07). Two APIs, both keyed by the unique_id MDR sent in its
+ * webhook: API 1 /responded (before every call) and API 2 /call-result
+ * (after every call). The old resend-email API is gone.
  *
  * Paths are built from MDR_API_BASE_URL rather than taken from the payload's
  * `callbacks` URLs, so our Bearer token only ever goes to the configured MDR host.
@@ -19,15 +20,12 @@ export interface CallStopStatus {
   error?: string;
 }
 
-/** MDR's fixed call_status vocabulary for API 3 (uppercase exactly). */
-export type MdrCallStatus =
-  | "SHIPMENT_ACCEPTED"
-  | "SHIPMENT_DECLINED"
-  | "FOLLOW_UP_REQUIRED"
-  | "NO_ANSWER"
-  | "LEFT_VOICEMAIL"
-  | "CALL_DROPPED"
-  | "WRONG_CONTACT";
+/**
+ * MDR's fixed call_status vocabulary for API 2 (uppercase exactly).
+ * CALL_ANSWERED and WRONG_CONTACT stop the calls on MDR's side; the other
+ * three are retried up to the maximum attempts.
+ */
+export type MdrCallStatus = "CALL_ANSWERED" | "WRONG_CONTACT" | "NO_ANSWER" | "LEFT_VOICEMAIL" | "CALL_DROPPED";
 
 /**
  * API 1 — GET /rate-confirmation-call/{unique_id}/responded. Must be called
@@ -45,8 +43,9 @@ export async function checkCarrierResponded(uniqueId: string): Promise<CallStopS
       data?: {
         should_call?: boolean;
         responded?: boolean;
-        accepted?: boolean;
-        declined?: boolean;
+        answered?: boolean;
+        max_attempt_reached?: boolean;
+        call_stopped_by_broker?: boolean;
       };
     }>(`${base(uniqueId)}/responded`);
 
@@ -59,7 +58,15 @@ export async function checkCarrierResponded(uniqueId: string): Promise<CallStopS
     if (shouldCall) return { uniqueId, stopped: false, reason: null };
 
     const d = res.data!;
-    const reason = d.accepted ? "carrier accepted" : d.declined ? "carrier declined" : d.responded ? "carrier responded" : "should_call=false";
+    const reason = d.responded
+      ? "confirmed in their TMS system"
+      : d.answered
+        ? "a call was already answered"
+        : d.max_attempt_reached
+          ? "max attempts reached"
+          : d.call_stopped_by_broker
+            ? "stopped by the broker"
+            : "should_call=false";
     return { uniqueId, stopped: true, reason };
   } catch (err: any) {
     if (err instanceof MdrApiError && err.status === 404) {
@@ -72,18 +79,7 @@ export async function checkCarrierResponded(uniqueId: string): Promise<CallStopS
 }
 
 /**
- * API 2 — POST /rate-confirmation-call/{unique_id}/resend-email (no body).
- * MDR resends the same rate confirmation email to the carrier. A 500 means
- * the send failed and is safe to retry. Throws on failure.
- */
-export async function resendRateConfirmationEmail(uniqueId: string): Promise<{ sentTo: string | null }> {
-  const res = await mdrPost<{ success?: boolean; data?: { sent_to?: string } }>(`${base(uniqueId)}/resend-email`);
-  if (res?.success === false) throw new Error(`MDR resend-email returned success=false: ${JSON.stringify(res)}`);
-  return { sentTo: res?.data?.sent_to ?? null };
-}
-
-/**
- * API 3 — POST /rate-confirmation-call/{unique_id}/call-result, once per call
+ * API 2 — POST /rate-confirmation-call/{unique_id}/call-result, once per call
  * attempt. call_id must be unique (we send the Vapi call id); a duplicate
  * call_id comes back 422 — the caller treats that as "already reported".
  * Extra fields are stored by MDR as-is. Throws on failure.

@@ -1,5 +1,5 @@
 /**
- * Receiver for MDR's Agent 5 push webhook (carrier rate confirmation call
+ * Receiver for MDR's Agent 5 push webhook (rate confirmation alert call
  * request). MDR retries 3 times, 60 s apart, on any non-2xx — so we 2xx as
  * soon as the raw payload is safely stored.
  *
@@ -8,7 +8,7 @@
  * 2. Upserts a RateConfirmationRequest keyed on unique_id.
  * 3. Immediately runs dispatch.ts's processRequest for it (same as Agent 4):
  *    /responded check → place attempt 1 right now → store the attempt.
- *    No calling-window gate for attempt 1. Attempts 2-4 come from cron.
+ *    No calling-window gate for attempt 1. Attempts 2-3 come from cron.
  *    A re-sent webhook for a request already in progress just goes through
  *    the same checks (cadence/in-progress guard), so it never double-dials.
  *
@@ -38,7 +38,6 @@ export function extractRequest(body: any) {
       broker: p?.broker ?? null,
       carrier: p?.carrier ?? null,
       callbacks: p?.callbacks ?? null,
-      ...(p?.email_subject || body?.email_subject ? { email_subject: String(p?.email_subject ?? body?.email_subject) } : {}),
       phone: p?.carrier?.phone != null ? String(p.carrier.phone) : null,
       ...(p?.carrier?.timezone || p?.timezone ? { timezone: p?.carrier?.timezone ?? p?.timezone } : {}),
     },

@@ -16,7 +16,7 @@ const callAttemptSchema = new Schema(
     attemptNumber: { type: Number, required: true },
 
     scheduledFor: { type: Date, required: true },
-    // True when this attempt was dialed at a carrier-requested callback time.
+    // Legacy (reminder script): dialed at a carrier-requested callback time. Always false now.
     isCallback: { type: Boolean, default: false },
     // Indexed: every tool-call and end-of-call webhook looks the attempt up by this.
     vapiCallId: { type: String, index: true, sparse: true },
@@ -36,18 +36,21 @@ const callAttemptSchema = new Schema(
     // Set by tool calls mid-call; filled in by end-of-call if no tool fired.
     callResult: {
       type: String,
-      // follow_up: carrier needs time (no set callback time) -> FOLLOW_UP_REQUIRED.
+      // answered: the carrier heard the alert -> CALL_ANSWERED.
+      // connected: picked up, alert not finished -> CALL_DROPPED.
       // ivr_failed: stuck in a phone menu, never reached a person -> NO_ANSWER.
-      enum: ["accepted", "declined", "callback", "follow_up", "wrong_contact", "connected", "voicemail", "ivr_failed"],
+      // accepted / declined / callback / follow_up: legacy values from the
+      // earlier reminder script, kept so old records still validate.
+      enum: ["answered", "wrong_contact", "connected", "voicemail", "ivr_failed", "accepted", "declined", "callback", "follow_up"],
     },
+    // What the carrier said (alert_delivered) or who was reached (wrong contact).
     outcomeNote: String,
-    declineReason: String,
 
-    // schedule_callback
+    // Legacy fields from the earlier reminder script (decline / callback /
+    // resend-email); no longer written, kept for old records.
+    declineReason: String,
     callbackAt: Date,
     callbackReason: String,
-
-    // resend_rate_confirmation_email (MDR API 2)
     emailResentAt: Date,
     emailResentTo: String,
     emailResendError: String,

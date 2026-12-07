@@ -1,28 +1,26 @@
 /**
- * Builds the Vapi variableValues for an Agent 5 call (carrier rate
- * confirmation reminder) from MDR's webhook payload: quote, broker, carrier.
+ * Builds the Vapi variableValues for an Agent 5 call (rate confirmation
+ * alert) from MDR's webhook payload: quote, broker, carrier.
  *
- * Wording follows MDR's "Everly Call Transcripts – Carrier Rate Confirmation
- * Reminder" (2026-12-03): every value is turned into the exact spoken form
- * here, in code, so the voice never has to guess how to say an ID, a ZIP or
- * an amount:
+ * Wording follows MDR's "Everly Call Transcripts – Rate Confirmation Alert"
+ * (2026-12-07): every value is turned into the exact spoken form here, in
+ * code, so the voice never has to guess how to say an ID or an amount:
  *   carrier name   REDAS INC            -> "Redas Inc"
  *   shipment id    132622621            -> "one three two, six two two, six two one"
- *   origin/dest    San Pedro, CA 90731  -> "San Pedro, California" (no ZIP)
+ *   origin/dest    San Pedro, CA 90731  -> "San Pedro" (city only)
  *   equipment      20 ft                -> "twenty-foot container"
  *   weight         30,157 lbs           -> "about thirty thousand pounds"
  *   rate           850.00               -> "eight hundred fifty dollars"
+ *   TMS company    Acme TMS             -> as written; "TMS Company" when missing
  *   container/MBOL TIIU2949900          -> "T I I U, two nine four, nine nine zero zero" (only if asked)
- *   email          dispatch@redasinc.com -> "dispatch at redasinc dot com"
  *
  * Same rule as Agent 4: a null/empty value is never mentioned — every
  * sentence below is assembled only from the fields MDR actually sent.
  */
-import { greetingForTimezone, formatCurrentTime, isValidTimezone } from "./callingWindow.js";
+import { greetingForTimezone, isValidTimezone } from "./callingWindow.js";
 
 export interface RateConfirmationPayload {
   unique_id?: string;
-  email_subject?: string | null;
   quote?: {
     id?: number;
     shipment_id?: string | number | null;
@@ -36,6 +34,8 @@ export interface RateConfirmationPayload {
     container_number?: string | null;
     mbol?: string | null;
     commodity_description?: string | null;
+    /** The TMS company that sends the carrier the rate confirmation email. */
+    tms_company_name?: string | null;
   } | null;
   broker?: { name?: string | null; email?: string | null } | null;
   carrier?: {
@@ -222,81 +222,84 @@ export function spokenWeight(value: string | number): string {
   return `${rounded === n ? "" : "about "}${numberToWords(rounded)} pounds`;
 }
 
-/** "dispatch@redasinc.com" -> "dispatch at redasinc dot com". */
-export function spokenEmail(value: string): string {
-  return String(value)
-    .trim()
-    .toLowerCase()
-    .replace(/@/g, " at ")
-    .replace(/\./g, " dot ")
-    .replace(/_/g, " underscore ")
-    .replace(/-/g, " dash ")
-    .replace(/\s+/g, " ")
-    .trim();
+/** "San Pedro, CA 90731" -> "San Pedro": the city only, as MDR's alert script says it. */
+export function spokenCity(value: string): string {
+  return String(value).split(",")[0].replace(/\b\d{5}(?:-\d{4})?\b/g, "").trim();
 }
 
-export const DEFAULT_EMAIL_SUBJECT_START = "Reminder: Please Sign Rate Confirmation";
+// MDR: "if we don't have it, it is \"TMS Company\"".
+export const DEFAULT_TMS_COMPANY = "TMS Company";
 
-/**
- * Only the start of the subject, to help the carrier find the email:
- * "Reminder (1-Hour Follow-Up): Please Sign Rate Confirmation for Shipment #… (…)" ->
- * "Reminder: Please Sign Rate Confirmation". MDR's sample payload has no
- * email_subject yet, so the default is the start MDR's transcript uses.
- */
-export function emailSubjectStart(subject: unknown): string {
-  if (!present(subject)) return DEFAULT_EMAIL_SUBJECT_START;
-  const s = String(subject)
-    .replace(/\([^)]*\)/g, "")
-    .split(/\s+for\s+shipment\b|\s+for\s+#|#/i)[0]
-    .replace(/\s+:/g, ":")
-    .replace(/\s+/g, " ")
-    .trim();
-  return s || DEFAULT_EMAIL_SUBJECT_START;
+export function tmsCompanyName(payload: RateConfirmationPayload): string {
+  const v = payload?.quote?.tms_company_name;
+  return present(v) ? String(v).trim().replace(/\s+/g, " ") : DEFAULT_TMS_COMPANY;
 }
 
 // ---------- sentences the prompt reads ----------
 
 const carrierName = (p: RateConfirmationPayload) => (present(p?.carrier?.name) ? spokenCompanyName(String(p.carrier.name)) : "");
 
-/** "Adience Developer Test 1 at MDR", or just "MDR" without a broker name. */
-function callingFor(p: RateConfirmationPayload): string {
-  return present(p?.broker?.name) ? `${String(p.broker.name).trim()} at MDR` : "MDR";
+/** The broker, as written ("Adience Developer Test 1"); "the broker" when missing. */
+export function brokerName(p: RateConfirmationPayload): string {
+  return present(p?.broker?.name) ? String(p.broker.name).trim() : "the broker";
+}
+
+/** "MDR on behalf of Adience Developer Test 1", or just "MDR" without a broker name. */
+function callingFrom(p: RateConfirmationPayload): string {
+  return present(p?.broker?.name) ? `MDR on behalf of ${String(p.broker.name).trim()}` : "MDR";
 }
 
 /**
- * "shipment one three two, six two two, six two one, a twenty-foot container
- * from San Pedro, California to Memphis, Tennessee" — parts left out when missing.
+ * "shipment one three two, six two two, six two one, San Pedro to Memphis: a
+ * twenty-foot container, about thirty thousand pounds, at eight hundred fifty
+ * dollars" — parts left out when missing.
  */
-export function shipmentIntro(payload: RateConfirmationPayload): string {
+export function shipmentSummary(payload: RateConfirmationPayload): string {
   const q = payload?.quote;
   const id = present(q?.shipment_id) ? `shipment ${spokenId(q.shipment_id)}` : "a shipment";
+  const from = present(q?.origin) ? spokenCity(String(q.origin)) : "";
+  const to = present(q?.destination) ? spokenCity(String(q.destination)) : "";
+  const route = from && to ? `${from} to ${to}` : from ? `from ${from}` : to ? `to ${to}` : "";
   const equipment = present(q?.equipment) ? spokenEquipment(String(q.equipment)) : "";
   const article = equipment ? (/^[aeiou]/i.test(equipment) ? "an" : "a") : "";
-  const from = present(q?.origin) ? spokenPlace(String(q.origin)) : "";
-  const to = present(q?.destination) ? spokenPlace(String(q.destination)) : "";
-  const route = from && to ? `from ${from} to ${to}` : from ? `from ${from}` : to ? `to ${to}` : "";
-  const what = [equipment ? `${article} ${equipment}` : "", route].filter(Boolean).join(" ");
-  return what ? `${id}, ${what}` : id;
+  const weight = present(q?.weight) ? spokenWeight(q.weight) : "";
+  const rate = present(q?.carrier_buy_rate) ? `at ${spokenMoney(q.carrier_buy_rate)}` : "";
+  const details = [equipment ? `${article} ${equipment}` : "", weight, rate].filter(Boolean).join(", ");
+  const head = route ? `${id}, ${route}` : id;
+  return details ? `${head}: ${details}` : head;
 }
 
-/** "The agreed rate is eight hundred fifty dollars for about thirty thousand pounds." */
-export function rateLine(payload: RateConfirmationPayload): string {
-  const q = payload?.quote;
-  const rate = present(q?.carrier_buy_rate) ? spokenMoney(q.carrier_buy_rate) : "";
-  const weight = present(q?.weight) ? spokenWeight(q.weight) : "";
-  if (rate && weight) return `The agreed rate is ${rate} for ${weight}.`;
-  if (rate) return `The agreed rate is ${rate}.`;
-  return "";
+/**
+ * The whole alert, word for word: "This is a quick alert about shipment …. You
+ * should have received a rate confirmation email for it from Acme TMS, and it
+ * isn't confirmed yet. If you've already confirmed it, please ignore this call."
+ * The server checks the transcript for "isn't confirmed yet" (callOutcome.ts),
+ * so keep that phrase.
+ */
+export function alertMessage(payload: RateConfirmationPayload, ending: "call" | "message" = "call"): string {
+  return (
+    `This is a quick alert about ${shipmentSummary(payload)}. ` +
+    `You should have received a rate confirmation email for it from ${tmsCompanyName(payload)}, and it isn't confirmed yet. ` +
+    `If you've already confirmed it, please ignore this ${ending}.`
+  );
+}
+
+/** The rate alone, for questions: "eight hundred fifty dollars" ("" when missing). */
+export function rateSpoken(payload: RateConfirmationPayload): string {
+  const r = payload?.quote?.carrier_buy_rate;
+  return present(r) ? spokenMoney(r) : "";
 }
 
 /** Details Everly gives ONLY when the carrier asks — never read out unprompted. */
 export function onlyIfAskedDetails(payload: RateConfirmationPayload): string {
   const q = payload?.quote;
   const lines: string[] = [];
+  if (present(q?.customer_reference_number)) lines.push(`Reference number: ${spokenId(q.customer_reference_number)}`);
   if (present(q?.container_number)) lines.push(`Container number: ${spokenId(q.container_number)}`);
   if (present(q?.mbol)) lines.push(`MBOL (Master Bill of Lading): ${spokenId(q.mbol)}`);
-  if (present(q?.customer_reference_number)) lines.push(`Reference number: ${spokenId(q.customer_reference_number)}`);
   if (present(q?.commodity_description)) lines.push(`Commodity (what's in the container): ${String(q.commodity_description).trim().toLowerCase()}`);
+  if (present(q?.origin)) lines.push(`Origin: ${spokenPlace(String(q.origin))}`);
+  if (present(q?.destination)) lines.push(`Destination: ${spokenPlace(String(q.destination))}`);
   if (present(q?.weight)) lines.push(`Weight: ${spokenWeight(q.weight)}`);
   if (present(q?.equipment)) lines.push(`Equipment: ${spokenEquipment(String(q.equipment))}`);
   return lines.length ? lines.join("\n") : "(none)";
@@ -309,66 +312,29 @@ export function resolveTimezone(request: { timezone?: string | null } | null | u
   return "America/New_York";
 }
 
-function formatCurrentDate(timezone: string, at: Date = new Date()): string {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  }).format(at);
-}
-
 /** MDR's voicemail (under 30 seconds), built server-side so a missing field never leaves a gap. */
 export function buildVoicemailMessage(payload: RateConfirmationPayload): string {
   const name = carrierName(payload);
-  const q = payload?.quote;
-  const from = present(q?.origin) ? spokenPlace(String(q.origin)) : "";
-  const to = present(q?.destination) ? spokenPlace(String(q.destination)) : "";
-  const id = present(q?.shipment_id) ? `shipment ${spokenId(q.shipment_id)}` : "a shipment";
-  const route = from && to ? `, from ${from} to ${to}` : "";
-  const email = present(payload?.carrier?.email) ? ` to ${spokenEmail(String(payload.carrier.email))}` : "";
-  return (
-    `Hi, this is Everly, an AI assistant calling on behalf of ${callingFor(payload)}${name ? `, for ${name}` : ""}. ` +
-    `I'm calling about ${id}${route}. The rate confirmation hasn't been confirmed in your TMS system yet. ` +
-    `Please open the email we sent${email} and use the link inside to confirm the shipment in your TMS system, ` +
-    "so we can finalize dispatch. Thank you."
-  );
+  const behalf = present(payload?.broker?.name) ? `, calling on behalf of ${String(payload.broker.name).trim()}` : "";
+  return `Hi, this is Everly from MDR${behalf}${name ? `, for ${name}` : ""}. ${alertMessage(payload, "message")} Thank you.`;
 }
 
 export interface CallContext {
   attemptNumber: number;
   isFinalAttempt: boolean;
-  /** Set when this call is a carrier-requested callback. */
-  callback?: { reason?: string | null } | null;
-}
-
-function buildCallbackContext(ctx: CallContext): string {
-  if (!ctx?.callback) return "";
-  return `This is a callback the carrier asked for${present(ctx.callback.reason) ? ` (reason: ${ctx.callback.reason})` : ""}.`;
 }
 
 export function buildCallVariables(payload: RateConfirmationPayload, timezone: string, ctx: CallContext): Record<string, string> {
-  const now = new Date();
-  const phone = payload?.phone ?? payload?.carrier?.phone;
   return {
     carrierName: carrierName(payload) || "the carrier",
-    callingFor: callingFor(payload),
-    shipmentIntro: shipmentIntro(payload),
+    callingFrom: callingFrom(payload),
+    brokerName: brokerName(payload),
+    tmsCompany: tmsCompanyName(payload),
+    alertMessage: alertMessage(payload),
     shipmentNumber: present(payload?.quote?.shipment_id) ? spokenId(payload.quote.shipment_id) : "",
-    rateLine: rateLine(payload),
+    rate: rateSpoken(payload),
     onlyIfAsked: onlyIfAskedDetails(payload),
-    carrierEmail: present(payload?.carrier?.email) ? spokenEmail(String(payload.carrier.email)) : "",
-    emailSubjectStart: emailSubjectStart(payload?.email_subject),
-    phoneSpoken: present(phone) ? spokenPhone(phone) : "",
-    // Time anchors in the carrier's zone — needed for relative callbacks ("in an hour").
-    greeting: greetingForTimezone(timezone, now),
-    currentDate: formatCurrentDate(timezone, now),
-    currentTime: formatCurrentTime(timezone, now),
-    timezone,
-    attemptStatus: ctx?.isFinalAttempt
-      ? "This is the FINAL scheduled call attempt for this carrier."
-      : `This is call attempt ${ctx?.attemptNumber ?? 1}.`,
-    callbackContext: buildCallbackContext(ctx),
+    greeting: greetingForTimezone(timezone, new Date()),
+    attemptStatus: `This is call attempt ${ctx?.attemptNumber ?? 1}${ctx?.isFinalAttempt ? " (the last one)" : ""}.`,
   };
 }

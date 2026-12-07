@@ -7,26 +7,22 @@
  * Context (request, attempt) is never taken from the LLM — it's resolved
  * from message.call.id → RateConfirmationCallAttempt.vapiCallId.
  *
- * Tools (flow from MDR's Everly call transcripts, 2026-12-03):
- *   resend_rate_confirmation_email → MDR API 2
- *   mark_shipment_accepted / log_decline / log_wrong_contact → final, stop calling
- *   log_follow_up → FOLLOW_UP_REQUIRED, normal retry schedule
- *   schedule_callback → FOLLOW_UP_REQUIRED, next call at the carrier's time
+ * Tools (MDR's "Everly Call Transcripts – Rate Confirmation Alert", 2026-12-07):
+ *   alert_delivered → CALL_ANSWERED, stop calling
+ *   log_wrong_contact → WRONG_CONTACT, stop calling
  *   reportIvrStep / reportIvrFailure → phone menu handling, copied from Agent 3
  *
- * Outcome tools end the call through closeWith(): the server speaks MDR's
+ * Both outcome tools end the call through closeWith(): the server speaks the
  * closing line and hangs up via Vapi Live Call Control, so Everly says nothing
  * herself (the model skipped or doubled the closing on live test calls).
  */
 import type { HydratedDocument } from "mongoose";
 import { RateConfirmationCallAttempt, RateConfirmationRequest } from "../db/models/index.js";
-import { isDuplicateCallId, resendRateConfirmationEmail, submitCallResult } from "../mdr/api.js";
-import { applyCallOutcome, buildCallSummary, mapToMdrCallStatus } from "./callOutcome.js";
-import { spokenEmail } from "./callVariables.js";
+import { isDuplicateCallId, submitCallResult } from "../mdr/api.js";
+import { applyCallOutcome, buildCallSummary, mapToMdrCallStatus, STOPPING_RESULTS } from "./callOutcome.js";
 import { endCallSilently, sayAndEndCall } from "../vapi/callControl.js";
 import { IVR_FAILURE_REASONS } from "../assistant/tools.js";
 import { MAX_CALL_ATTEMPTS } from "./cadence.js";
-import { isValidTimezone, wallClockToUtc } from "./callingWindow.js";
 import { getCallPrice } from "../twilio/calls.js";
 import { buildPlayableRecordingUrl } from "./recordings.js";
 
@@ -65,18 +61,10 @@ export async function handleToolCalls(toolCallList: ToolCall[], vapiCallId: stri
 
 async function dispatchTool(name: string, params: Record<string, any>, ctx: Ctx) {
   switch (name) {
-    case "resend_rate_confirmation_email":
-      return resendEmail(ctx);
-    case "mark_shipment_accepted":
-      return markAccepted(params, ctx);
-    case "log_decline":
-      return logDecline(params, ctx);
+    case "alert_delivered":
+      return alertDelivered(params, ctx);
     case "log_wrong_contact":
       return logWrongContact(params, ctx);
-    case "log_follow_up":
-      return logFollowUp(params, ctx);
-    case "schedule_callback":
-      return scheduleCallback(params, ctx);
     case "reportIvrStep":
       return reportIvrStep(params, ctx);
     case "reportIvrFailure":
@@ -100,89 +88,36 @@ async function stopRequest(ctx: Ctx, reason: string) {
   }
 }
 
-// Accepted / declined / wrong contact can't be overwritten by a softer outcome later in the call.
-const FINAL_RESULTS = new Set(["accepted", "declined", "wrong_contact"]);
-const alreadyFinal = (attempt: any) =>
-  FINAL_RESULTS.has(attempt?.callResult)
-    ? { ok: false, error: "already_recorded", message: `The outcome (${attempt.callResult}) is already recorded for this call. Just close the call.` }
-    : null;
+// An outcome recorded in this call can't be overwritten by another tool call.
+const FINAL_RESULTS = STOPPING_RESULTS;
 
 /**
  * Outcome recorded → the closing line. Our server speaks it word for word and
  * ends the call (Live Call Control), so the model can't skip it. Without a
  * control URL the model is told to say it and call endCall itself.
  */
-async function closeWith(attempt: any, line: string): Promise<Record<string, unknown>> {
-  if (attempt?.controlUrl && (await sayAndEndCall(attempt.controlUrl, `${line} Have a great day.`))) {
+async function closeWith(attempt: any, line: string, fallbackLine: string): Promise<Record<string, unknown>> {
+  if (attempt?.controlUrl && (await sayAndEndCall(attempt.controlUrl, line))) {
     return { ok: true, instruction: "Recorded. The system is saying the closing line and ending the call — say nothing and call no tool." };
   }
   return {
     ok: true,
-    instruction: `Recorded. Now say this closing line: "${line}" Then call endCall. Don't say goodbye; the system does.`,
+    instruction: `Recorded. Now say this closing line: "${fallbackLine}" Then call endCall. Don't say goodbye; the system does.`,
   };
 }
 
-const needsConfirmation = (question: string, tool: string) => ({
-  ok: false,
-  error: "needs_confirmation",
-  instruction:
-    `Nothing was recorded. Ask the carrier in plain words first, e.g. "${question}" Only call ${tool} again ` +
-    "with confirmedByCarrier true after they clearly say yes.",
-});
-
 // ---------- tools ----------
 
-async function resendEmail({ attempt }: Ctx) {
-  // Once per call is enough — a second request just repeats where it went.
-  if (attempt.emailResentAt) {
-    const to = attempt.emailResentTo ?? null;
-    return { ok: true, alreadyResentThisCall: true, sentTo: to, sentToSpoken: to ? spokenEmail(to) : null };
+async function alertDelivered(params: any, ctx: Ctx) {
+  if (FINAL_RESULTS.has(ctx.attempt.callResult)) {
+    return { ok: true, instruction: "Already recorded. Say nothing and call no tool." };
   }
-  try {
-    const { sentTo } = await resendRateConfirmationEmail(attempt.uniqueId);
-    attempt.emailResentAt = new Date();
-    attempt.emailResentTo = sentTo ?? undefined;
-    attempt.emailResendError = undefined;
-    await attempt.save();
-    return { ok: true, sentTo, sentToSpoken: sentTo ? spokenEmail(sentTo) : null };
-  } catch (err) {
-    attempt.emailResendError = (err as Error)?.message;
-    await attempt.save();
-    console.error(`resend-email failed for ${attempt.uniqueId}:`, err);
-    return {
-      ok: false,
-      error: "resend_failed",
-      message:
-        "MDR could not resend the email. You may try once more. If it fails again, never say it was sent: tell the " +
-        "carrier you couldn't resend it just now and MDR's team will make sure they get it, then CARRY ON with the call " +
-        "(ask whether they're able to take this shipment). Never end the call because of this.",
-    };
-  }
-}
-
-async function markAccepted(params: any, ctx: Ctx) {
-  if (params?.confirmedByCarrier !== true) {
-    return needsConfirmation("So you'll take this shipment and confirm it in your TMS system?", "mark_shipment_accepted");
-  }
-  ctx.attempt.callResult = "accepted";
-  ctx.attempt.outcomeNote = str(params?.note) || undefined;
+  ctx.attempt.callResult = "answered";
+  ctx.attempt.outcomeNote = str(params?.carrierResponse) || undefined;
   await ctx.attempt.save();
-  await stopRequest(ctx, "Carrier accepted the shipment");
-  return closeWith(ctx.attempt, "Perfect, thank you. Once it's confirmed in your TMS system, dispatch can be finalized.");
-}
-
-async function logDecline(params: any, ctx: Ctx) {
-  // A decline is permanent (stop_call + SHIPMENT_DECLINED, MDR emails the
-  // broker), so it needs an explicit yes to a confirmation question.
-  if (params?.confirmedByCarrier !== true) {
-    return needsConfirmation("Just to confirm, you're declining this shipment?", "log_decline");
-  }
-  ctx.attempt.callResult = "declined";
-  ctx.attempt.declineReason = str(params?.reason) || "other";
-  ctx.attempt.outcomeNote = str(params?.note) || undefined;
-  await ctx.attempt.save();
-  await stopRequest(ctx, `Declined: ${ctx.attempt.declineReason}`);
-  return closeWith(ctx.attempt, "Got it. I'll let the broker know so they can assign another carrier. Thanks for your time.");
+  await stopRequest(ctx, "Alert given (CALL_ANSWERED)");
+  // MDR's transcripts close with "Thank you for your time. Have a great day."
+  return closeWith(ctx.attempt, "Thank you for your time. Have a great day.", "Thank you for your time.");
 }
 
 async function logWrongContact(params: any, ctx: Ctx) {
@@ -190,51 +125,8 @@ async function logWrongContact(params: any, ctx: Ctx) {
   ctx.attempt.outcomeNote = str(params?.note) || undefined;
   await ctx.attempt.save();
   await stopRequest(ctx, "Wrong contact");
-  return closeWith(ctx.attempt, "Thank you, I'll update our records. Sorry to bother you.");
-}
-
-async function logFollowUp(params: any, { attempt }: Ctx) {
-  const final = alreadyFinal(attempt);
-  if (final) return final;
-  attempt.callResult = "follow_up";
-  attempt.outcomeNote = str(params?.note) || undefined;
-  await attempt.save();
-  return closeWith(
-    attempt,
-    "No problem, I'll note that. When you're ready, you can confirm it in your TMS system with the link in the email. Thanks for your time."
-  );
-}
-
-async function scheduleCallback(params: any, { attempt }: Ctx) {
-  const final = alreadyFinal(attempt);
-  if (final) return final;
-  // Interpreted as wall-clock time in the zone this attempt used — never any
-  // offset the LLM embedded (same rule as Agents 2 and 4).
-  const raw = str(params?.callbackDateTime);
-  let when: Date;
-  try {
-    when = isValidTimezone(attempt.timezone) ? wallClockToUtc(raw, attempt.timezone) : new Date(raw);
-  } catch (err) {
-    throw new Error(`Invalid callbackDateTime ${JSON.stringify(raw)}: ${(err as Error)?.message}`);
-  }
-  if (Number.isNaN(when.getTime())) throw new Error(`Invalid callbackDateTime ${JSON.stringify(raw)}`);
-
-  const now = Date.now();
-  if (when.getTime() < now - 5 * 60_000) {
-    return { ok: false, error: "callback_time_in_past", message: "That time has already passed — re-check against currentTime and ask again." };
-  }
-  if (when.getTime() > now + 14 * 24 * 60 * 60_000) {
-    return { ok: false, error: "callback_too_far", message: "Callbacks can be at most 14 days out — ask for an earlier time." };
-  }
-
-  attempt.callResult = "callback";
-  attempt.callbackAt = when;
-  attempt.callbackReason = str(params?.reason) || undefined;
-  await attempt.save();
-  return {
-    ...(await closeWith(attempt, "Got it, we'll call you back then. Thanks for your time.")),
-    callbackAt: when.toISOString(),
-  };
+  // MDR: "I'm sorry about that. Thank you, and have a good day."
+  return closeWith(ctx.attempt, "I'm sorry about that. Thank you, and have a good day.", "I'm sorry about that. Thank you.");
 }
 
 // ---------- phone menus (IVR), same rules as Agent 3 ----------
@@ -383,7 +275,7 @@ function applyIvrFromReport(attempt: any, message: any) {
     attempt.ivrFailureReason = "IVR_NO_ANSWER";
     console.warn(`end-of-call-report: ${message?.call?.id} menu navigated but no person came on — IVR_NO_ANSWER`);
   }
-  if (attempt.ivrFailureReason && !FINAL_RESULTS.has(attempt.callResult) && attempt.callResult !== "callback" && attempt.callResult !== "follow_up") {
+  if (attempt.ivrFailureReason && !FINAL_RESULTS.has(attempt.callResult)) {
     attempt.callResult = "ivr_failed";
   }
 }
@@ -445,10 +337,8 @@ export async function handleEndOfCallReport(message: any) {
         provider: "vapi",
         call_result: attempt.callResult,
         ended_reason: attempt.endedReason,
-        callback_at: attempt.callbackAt?.toISOString(),
         ivr_failure_reason: attempt.ivrFailureReason,
         ivr_keys_pressed: attempt.ivrSteps?.length ? attempt.ivrSteps.map((st: any) => st.key_pressed).join(", ") : undefined,
-        email_resent: attempt.emailResentAt ? true : undefined,
         vapi_cost: attempt.vapiCost,
         twilio_cost: attempt.twilioCost,
         total_cost:
@@ -473,7 +363,12 @@ export async function handleEndOfCallReport(message: any) {
     await attempt.save();
   }
 
-  if (attempt.attemptNumber >= MAX_CALL_ATTEMPTS) {
+  // The alert reached the carrier (also when they hung up right after it,
+  // without the tool call) or it was the wrong number: MDR stops the calls,
+  // and so do we.
+  if (STOPPING_RESULTS.has(String(attempt.callResult ?? ""))) {
+    await stopRequest({ attempt, request: null }, attempt.callResult === "wrong_contact" ? "Wrong contact" : "Alert given (CALL_ANSWERED)");
+  } else if (attempt.attemptNumber >= MAX_CALL_ATTEMPTS) {
     await stopRequest({ attempt, request: null }, "Max call attempts reached");
   }
 }

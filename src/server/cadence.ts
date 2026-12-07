@@ -5,13 +5,13 @@
  *     carrier called now.
  *   2nd call: 1 hour after the 1st, calling-window gated (cron)
  *   3rd call: 2 hours after the 2nd, calling-window gated (cron)
- *   4th call: next business morning (cron)
- * Max 4 attempts per rate-confirmation request. A carrier-requested callback replaces
- * the cadence for the next attempt (dispatch.ts) but still counts toward the 4.
+ * Max 3 attempts per request (MDR's Rate Confirmation Alert guide,
+ * 2026-12-07: "the first call plus 2 retries"). Only NO_ANSWER,
+ * LEFT_VOICEMAIL and CALL_DROPPED are retried.
  */
-import { nextCallingWindowOpen, nextBusinessMorning } from "./callingWindow.js";
+import { nextCallingWindowOpen } from "./callingWindow.js";
 
-export const MAX_CALL_ATTEMPTS = 4;
+export const MAX_CALL_ATTEMPTS = 3;
 
 const OFFSET_MINUTES_FROM_PREVIOUS: Record<number, number> = {
   2: 60,
@@ -28,8 +28,6 @@ export function computeAttemptSchedule(params: {
   if (attemptNumber === 1) return new Date();
 
   if (!previousAttemptAt) throw new Error(`Attempt ${attemptNumber} requires previousAttemptAt`);
-
-  if (attemptNumber === 4) return nextBusinessMorning(timezone, previousAttemptAt);
 
   const offsetMinutes = OFFSET_MINUTES_FROM_PREVIOUS[attemptNumber];
   if (!offsetMinutes) throw new Error(`Unsupported attempt number: ${attemptNumber}`);
